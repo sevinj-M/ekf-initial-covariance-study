@@ -4,7 +4,7 @@ Paper and experiment files for a study of how the initial covariance `P0` affect
 growth-rate estimation with a multi-pass EKF, compared with batch nonlinear least
 squares.
 
-**The paper PDF is being updated.**
+**[Read the paper (PDF)](paper/main.pdf)**
 
 **Status: draft.**
 
