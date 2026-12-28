@@ -1,0 +1,708 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{float}
+\usepackage[margin=1in]{geometry}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,allcolors=blue]{hyperref}
+
+\graphicspath{{figures/}}
+
+\newcommand{\rtrue}{r_{\mathrm{true}}}
+\newcommand{\rmse}{\mathrm{RMSE}}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator{\diag}{diag}
+
+\title{\textbf{Investigating the Effect of Initial Covariance Selection on
+Extended Kalman Filter Performance in a Nonlinear Growth System}}
+
+\author{Sevinj Mahmudova\thanks{Student researcher.}}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The Extended Kalman Filter (EKF) is widely used to estimate states and unknown
+parameters of nonlinear systems, but it must be given an initial covariance
+$P_0$. We test whether tuning $P_0$ improves growth-rate estimation in a
+two-species nonlinear growth model, and whether a tuned EKF can match batch
+nonlinear least squares (NLS). Only biomass is observed, with multiplicative
+lognormal noise. We combine 64 initial-guess configurations with 30 values of a
+covariance multiplier $c \in [10^{-7},10^{7}]$ and 30 noise realizations, giving
+57{,}600 filter runs of an existing multi-pass EKF implementation. NLS was more
+accurate than the EKF in all 64 configurations, even with $c$ chosen afterwards
+to minimize the EKF error: NLS had a root mean square error (RMSE) of about
+$0.0012$ throughout, while the best EKF result was $0.0017$ and the median ratio
+of EKF to NLS error was 110. The choice of $c$ had little effect in most
+configurations. In 35 of 64, the worst value of $c$ gave an RMSE less than 10\%
+above the best. The initial guess mattered far more, and underestimating the
+initial biomass by half led to divergence in 92\% of runs. The weak effect of
+$P_0$ must be read together with a property of the implementation: the state is
+reset between passes but the covariance is not, so $P_0$ does not directly
+initialize the pass from which the estimate is taken. The results therefore
+characterize this implementation and not the EKF in general.
+
+\medskip
+\noindent\textbf{Keywords:} Extended Kalman Filter, initial covariance, parameter
+estimation, nonlinear least squares, nonlinear growth dynamics.
+\end{abstract}
+
+\section{Introduction}
+
+In many dynamical systems only some of the state variables can be measured, and
+the parameters governing the dynamics are unknown. The Kalman filter
+\cite{kalman1960} estimates the state of a linear system recursively from noisy
+measurements. The Extended Kalman Filter (EKF) applies the same recursion to
+nonlinear systems by linearizing the dynamics and the observation model around
+the current estimate \cite{anderson1979}. Unknown parameters can be estimated
+together with the state by adding them to the state vector.
+
+The filter needs an initial estimate and an initial covariance $P_0$, which
+expresses how uncertain that estimate is. If $P_0$ is too small, the filter
+trusts a possibly wrong guess and corrects it slowly. If $P_0$ is too large, the
+first corrections can be so large that the linearization no longer holds. The
+EKF is known to be sensitive to such choices when it is used as a parameter
+estimator \cite{ljung1979}, and other filters have been proposed to reduce the
+linearization error \cite{julier1997}. In practice, $P_0$ is often set by hand.
+
+This study asks whether a systematic choice of $P_0$ improves the estimate of an
+unknown growth rate, and whether the improvement is enough to make the EKF
+competitive with a batch estimator that uses the whole trajectory at once.
+
+\subsection{Research Questions}
+
+\begin{enumerate}[label=\textbf{RQ\arabic*:},leftmargin=*]
+    \item Is there an initial covariance scaling $c^*$ that clearly minimizes the
+    EKF error for a given initial guess?
+    \item How does the quality of the initial guess affect $c^*$ and the
+    performance of the EKF?
+    \item Can the EKF with the best $c$ outperform batch NLS for any of the
+    initial guesses studied?
+\end{enumerate}
+
+\subsection{Contributions}
+
+\begin{itemize}
+    \item A full factorial study of initial covariance scaling and initial-guess
+    error in a nonlinear joint state and parameter estimation problem.
+    \item A comparison of the EKF at its empirically best covariance scaling with
+    batch NLS on the same synthetic observations.
+    \item An account of how the handling of the covariance between passes limits
+    what a sweep over $P_0$ can show.
+\end{itemize}
+
+\section{Mathematical Model}
+
+\subsection{Growth Dynamics}
+
+The system describes biomass $X(t)$ growing on a substrate $S(t)$:
+\begin{equation}
+    \frac{dX}{dt} = rXS, \qquad \frac{dS}{dt} = -rXS,
+    \label{eq:dynamics}
+\end{equation}
+where $r$ is a constant, unknown growth-rate parameter. The true values are
+\begin{equation}
+    X_0 = 0.05~\mathrm{mL^{-1}}, \qquad S_0 = 1.1~\mathrm{mL^{-1}}, \qquad
+    \rtrue = 0.4~\mathrm{mL\,h^{-1}},
+\end{equation}
+and the simulated duration is $T = 20$~h.
+
+Adding the two equations gives $d(X+S)/dt = 0$, so $X(t)+S(t) = M$ with
+$M = X_0+S_0 = 1.15~\mathrm{mL^{-1}}$. Substituting $S = M-X$ shows that biomass
+follows a logistic curve,
+\begin{equation}
+    X(t) = \frac{M}{1 + (S_0/X_0)\,e^{-rMt}}.
+    \label{eq:logistic}
+\end{equation}
+With the true values, $X$ reaches 99\% of $M$ after about 16.7~h. After that the
+curve is nearly flat, and new observations carry little information about $r$.
+
+\subsection{State-Space Representation}
+
+The growth rate is added to the state vector $\mathbf{x} = [X,\,S,\,r]^\top$ with
+$dr/dt = 0$, so that
+\begin{equation}
+    \frac{d\mathbf{x}}{dt} = \mathbf{f}(\mathbf{x}) =
+    \begin{bmatrix} rXS \\ -rXS \\ 0 \end{bmatrix},
+    \qquad
+    J(\mathbf{x}) = \frac{\partial \mathbf{f}}{\partial \mathbf{x}} =
+    \begin{bmatrix} rS & rX & XS \\ -rS & -rX & -XS \\ 0 & 0 & 0 \end{bmatrix}.
+    \label{eq:state}
+\end{equation}
+
+\subsection{Observation Model}
+
+Only biomass is observed, with multiplicative lognormal noise:
+\begin{equation}
+    y_k = X(t_k)\,e^{\epsilon_k}, \qquad \epsilon_k \sim \mathcal{N}(0,\sigma^2),
+    \qquad \sigma = 0.01.
+    \label{eq:observation}
+\end{equation}
+Taking logarithms makes the noise additive and Gaussian. The filter therefore
+uses $z_k = \log y_k$ as its measurement, with
+\begin{equation}
+    z_k = h(\mathbf{x}_k) + \epsilon_k, \qquad h(\mathbf{x}) = \log X, \qquad
+    H(\mathbf{x}) = \begin{bmatrix} 1/X & 0 & 0 \end{bmatrix}.
+\end{equation}
+The observation variance is set to its true value, $R = \sigma^2 = 10^{-4}$.
+
+\section{Methodology}
+
+\subsection{Synthetic Data}
+
+Trajectories are simulated with MobsPy and sampled every 5~minutes, which gives
+241 time points per trajectory. Each realization uses the same true parameters
+and a different random seed for the noise. Within a realization, the EKF and NLS
+receive the same observations.
+
+\subsection{Initial-Guess Errors}
+
+Each initial guess is the true value with a relative error applied:
+\begin{equation}
+    \hat X_0 = X_0(1+e_X), \qquad \hat S_0 = S_0(1+e_S), \qquad
+    \hat r_0 = \rtrue(1+e_r),
+\end{equation}
+with $e_X, e_S, e_r \in \{-0.5,\,0,\,0.5,\,2\}$. These levels represent an
+underestimate, a perfect guess, a moderate overestimate and a large overestimate.
+All $4^3 = 64$ combinations are tested.
+
+\subsection{Covariance Matrices}
+
+The initial covariance is diagonal and scales with the initial guess:
+\begin{equation}
+    P_0(c) = c\,\diag\!\left(\hat X_0^2,\ \hat S_0^2,\ \hat r_0^2\right).
+    \label{eq:P0}
+\end{equation}
+The multiplier $c$ takes 30 logarithmically spaced values from $10^{-7}$ to
+$10^{7}$. The process noise covariance has the same structure,
+\begin{equation}
+    Q = q\,\diag\!\left(\hat X_0^2,\ \hat S_0^2,\ \hat r_0^2\right), \qquad q = 10^{-4}.
+    \label{eq:Q}
+\end{equation}
+The scalar $q$ is fixed throughout. The matrix $Q$ is thus the same for all
+values of $c$ within a configuration, but it differs between configurations
+because it depends on the initial guess.
+
+\subsection{Extended Kalman Filter}
+
+At each step the state estimate is propagated by numerically integrating
+Eq.~\eqref{eq:state}, and the covariance by
+\begin{equation}
+    P_{k|k-1} = F_k P_{k-1|k-1} F_k^\top + Q, \qquad
+    F_k = \exp\!\big(J(\hat{\mathbf{x}}_{k|k-1})\,\Delta t\big).
+\end{equation}
+The measurement update is
+\begin{align}
+    K_k &= P_{k|k-1}H_k^\top\left(H_kP_{k|k-1}H_k^\top + R\right)^{-1},\\
+    \hat{\mathbf{x}}_{k|k} &= \hat{\mathbf{x}}_{k|k-1}
+        + K_k\left(\log y_k - \log \hat X_{k|k-1}\right),\\
+    P_{k|k} &= (I - K_kH_k)P_{k|k-1}.
+\end{align}
+After each update, every component of the state is clipped from below at
+$10^{-12}$.
+
+\subsection{Multi-Pass Procedure}
+\label{sec:multipass}
+
+The filter is run through the existing \texttt{ForwardBackwardObserver} class with
+three passes over the data. We used the class unmodified. Its behavior between
+passes matters for interpreting the results, so we state it explicitly:
+\begin{itemize}
+    \item The state estimate is reset to the initial guess and the time index to
+    the first observation. Every pass therefore processes the observations in
+    forward time order.
+    \item The covariance is \emph{not} reset. Each pass starts from the covariance
+    left by the previous one, so $P_0(c)$ is used directly only in the first pass.
+    \item The sign of the dynamics is reversed after each pass. The second pass
+    therefore propagates the state with $-\mathbf{f}$, while the first and third
+    use $\mathbf{f}$.
+\end{itemize}
+The procedure consequently differs from a conventional forward-backward scheme,
+in which the backward pass reads the data in reverse order. The final estimate
+$\hat r$ is the value at the last step of the third pass. The multiplier $c$ can
+influence it only through the covariance carried over from the first two passes.
+
+\subsection{Outcome Classification}
+
+The relative error of the growth rate is $\delta = |\hat r-\rtrue|/\rtrue$. Each
+run is assigned the first outcome that applies:
+\begin{enumerate}
+    \item \textbf{Diverged (numerical failure):} the run raises an error, the
+    state or covariance becomes non-finite, or $X$ or $S$ falls below $10^{-12}$.
+    \item \textbf{Converged:} $\delta < 10\%$ at each of the last 20 steps of the
+    final pass.
+    \item \textbf{Diverged (large error):} $\delta \geq 100\%$ at the final step.
+    \item \textbf{Inconclusive:} all other runs.
+\end{enumerate}
+
+\subsection{Batch Nonlinear Least Squares}
+
+The comparison method fits all unknowns $\boldsymbol\theta = (X_0,S_0,r)$ to the
+complete trajectory by minimizing the squared log residuals,
+\begin{equation}
+    \hat{\boldsymbol\theta}_{\mathrm{NLS}} = \argmin_{X_0,\,S_0,\,r>0}\
+    \sum_{k=1}^{N}\left[\log \hat X(t_k;\boldsymbol\theta) - \log y_k\right]^2,
+    \label{eq:nls}
+\end{equation}
+where $\hat X(t_k;\boldsymbol\theta)$ is obtained by numerical integration. Under
+the noise model in Eq.~\eqref{eq:observation} this is also the maximum likelihood
+estimate. The problem is solved with the Nelder--Mead method \cite{neldermead1965},
+starting from the same initial guess as the EKF. We refer to this method as NLS
+because the model is nonlinear in its parameters. It is labeled ``OLS'' in the
+project code.
+
+\section{Experimental Design}
+
+The full experiment contains
+\begin{equation}
+    64 \text{ configurations} \times 30 \text{ values of } c \times
+    30 \text{ realizations} = 57{,}600 \text{ EKF runs}.
+\end{equation}
+
+For each configuration and each $c$, accuracy is measured by
+\begin{equation}
+    \rmse(c) = \sqrt{\frac{1}{n_{\mathrm{valid}}}
+    \sum_{j=1}^{n_{\mathrm{valid}}}\left(\hat r_j(c)-\rtrue\right)^2},
+    \label{eq:rmse}
+\end{equation}
+where $n_{\mathrm{valid}}$ is the number of runs with a finite estimate. To avoid
+favoring values of $c$ for which only a few runs survive, we also compute the
+survival rate $\rho(c)$, the fraction of runs without numerical collapse, and
+define
+\begin{equation}
+    c^* = \argmin_{c\,:\,\rho(c)\geq 0.90}\ \rmse(c).
+    \label{eq:cstar}
+\end{equation}
+This is the best value on the tested grid, not a proven global optimum. Since
+$c^*$ is chosen using the same runs on which the error is reported, and using
+knowledge of $\rtrue$, the EKF error at $c^*$ is an optimistic figure. The
+comparison with NLS therefore favors the EKF.
+
+\section{Results}
+
+\subsection{Overall Outcomes}
+
+Of the 57{,}600 EKF runs, 9{,}828 (17.1\%) converged, 13{,}460 (23.4\%) diverged
+and 34{,}312 (59.6\%) were inconclusive. No run was recorded as a numerical
+collapse, and one run ended with another numerical error. The survival criterion
+in Eq.~\eqref{eq:cstar} was therefore met everywhere and excluded no value of $c$.
+
+Table~\ref{tab:magnitude} groups the runs by the largest absolute error among the
+three initial guesses. The convergence rate falls from 43.6\% for a perfect guess
+to 12.6\% when at least one guess is three times its true value. Even with a
+perfect guess, more than half of the runs did not converge.
+
+\begin{table}[H]
+\centering
+\caption{Outcomes over all values of $c$, grouped by the largest absolute
+initial-guess error.}
+\label{tab:magnitude}
+\begin{tabular}{lrrrr}
+\toprule
+$\max(|e_X|,|e_S|,|e_r|)$ & Runs & Converged & Diverged & Inconclusive \\
+\midrule
+0   & 900     & 392 (43.6\%)   & 0 (0.0\%)       & 508 (56.4\%) \\
+0.5 & 23{,}400 & 5{,}249 (22.4\%) & 6{,}944 (29.7\%) & 11{,}207 (47.9\%) \\
+2   & 33{,}300 & 4{,}187 (12.6\%) & 6{,}516 (19.6\%) & 22{,}597 (67.9\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Effect of the Initial Covariance (RQ1)}
+
+Figure~\ref{fig:rmse_curves} shows the RMSE as a function of $c$ for all 64
+configurations. Most curves are nearly flat over 14 orders of magnitude. In 35
+configurations the largest RMSE on the grid is less than 10\% above the smallest,
+and in 51 it is less than 50\% above. In only five configurations does it change by
+more than a factor of 10. All five have $e_S = -0.5$ or $e_X = 2$. For $e_X = 2$
+the curves become irregular above $c \approx 1$.
+
+Where the curve is flat, $c^*$ is not a meaningful optimum. In 27 configurations
+$c^*$ lies on the edge of the grid (11 at $10^{-7}$ and 16 at $10^{7}$). A distinct
+interior minimum appears in only a few cases. An example is
+$(e_X,e_S,e_r) = (0,-0.5,-0.5)$, where the RMSE is $0.0017$ at $c^* = 0.0067$ and
+$0.030$ at $c = 10^{7}$. The values for every configuration are given in
+Appendix~\ref{app:all}.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{rmse_vs_c.pdf}
+    \caption{EKF growth-rate RMSE against the covariance multiplier $c$. Each line
+    is one initial-guess configuration (30 realizations per point). Within each
+    panel, the four lines of the same shade differ in $e_r$. The dashed line is the
+    RMSE of batch NLS.}
+    \label{fig:rmse_curves}
+\end{figure}
+
+\subsection{Effect of the Initial Guess (RQ2)}
+
+The initial guess had a much larger effect than $c$, and the direction of the
+error mattered as well as its size (Table~\ref{tab:median} and
+Figure~\ref{fig:heatmaps}).
+
+\begin{itemize}
+    \item \textbf{Biomass.} With $e_X = -0.5$, 92.0\% of runs diverged and 0.3\%
+    converged. In 14 of these 16 configurations every run diverged even at $c^*$.
+    For the other three levels of $e_X$, at most 1.5\% of runs diverged.
+    \item \textbf{Substrate.} The convergence rate was 53.2\% for $e_S = -0.5$,
+    13.2\% for $e_S = 0$, 1.7\% for $e_S = 0.5$ and 0.2\% for $e_S = 2$.
+    Underestimating the substrate thus gave better results than knowing it exactly.
+    \item \textbf{Growth rate.} The effect was weaker. The convergence rate ranged
+    from 9.2\% ($e_r = 2$) to 22.5\% ($e_r = 0$).
+\end{itemize}
+
+At $c^*$, all 30 runs converged in five configurations, all of them with
+$e_S = -0.5$ and $e_X \geq 0$. In 40 configurations no run converged at $c^*$.
+
+\begin{table}[H]
+\centering
+\caption{EKF growth-rate RMSE at $c^*$, as the median over the four levels of
+$e_r$. The RMSE of batch NLS is $0.0012$ in every cell.}
+\label{tab:median}
+\begin{tabular}{lrrrr}
+\toprule
+ & $e_S=-0.5$ & $e_S=0$ & $e_S=0.5$ & $e_S=2$ \\
+\midrule
+$e_X=-0.5$ & 1.6099 & 2.1497 & 2.2293 & 1.5817 \\
+$e_X=0$ & 0.0285 & 0.0628 & 0.1277 & 0.2986 \\
+$e_X=0.5$ & 0.0297 & 0.0631 & 0.1239 & 0.2627 \\
+$e_X=2$ & 0.0155 & 0.0715 & 0.1074 & 0.1667 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{outcome_heatmaps.pdf}
+    \caption{Number of converged and diverged runs out of 30 for each configuration
+    and each $c$. Within each block of $e_S$, the four rows are
+    $e_r = -0.5,\,0,\,0.5,\,2$ from top to bottom. Runs that are neither converged
+    nor diverged are inconclusive.}
+    \label{fig:heatmaps}
+\end{figure}
+
+\subsection{Comparison with Batch NLS (RQ3)}
+
+Batch NLS was more accurate than the EKF at $c^*$ in all 64 configurations
+(Figure~\ref{fig:ekf_nls}). It was also more accurate at each of the 1{,}920
+combinations of configuration and $c$. The RMSE of NLS was between $0.00120$ and
+$0.00122$ regardless of the starting point, with a mean relative error of about
+0.26\%.
+
+The ratio of EKF to NLS RMSE at $c^*$ ranged from 1.4 to 5{,}020, with a median of
+110. The EKF came close to NLS in two configurations: $(0,-0.5,-0.5)$ with a ratio
+of 1.4, and $(0.5,-0.5,-0.5)$ with a ratio of 1.7. With a perfect initial guess the
+RMSE of the EKF was $0.043$, about 35 times that of NLS.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{ekf_vs_nls.pdf}
+    \caption{EKF growth-rate RMSE at the best $c$ (points) and up to the worst $c$
+    (vertical lines) for all 64 configurations, compared with batch NLS (dashed).
+    Within each group of four points, $e_r$ increases from left to right. Where no
+    vertical line is visible, the choice of $c$ made almost no difference.}
+    \label{fig:ekf_nls}
+\end{figure}
+
+\subsection{A Representative Configuration}
+
+Table~\ref{tab:representative} shows the configuration $(0.5,0.5,0.5)$, in which
+all three initial guesses are 50\% too high. The EKF remained numerically stable,
+but its estimates were wrong by about 30\% on average, and none of the 900 runs
+converged. Changing $c$ from its worst to its best value on the grid reduced the
+RMSE by only 1.4\%.
+
+\begin{table}[H]
+\centering
+\caption{Results for the configuration $(0.5,0.5,0.5)$, with 30 realizations per
+column. The column $c \approx 0.57$ is the grid point closest to $c = 1$.}
+\label{tab:representative}
+\begin{tabular}{lrrr}
+\toprule
+ & EKF, $c \approx 0.57$ & EKF, $c^* = 10^{7}$ & NLS \\
+\midrule
+RMSE & 0.1198 & 0.1190 & 0.0012 \\
+Mean relative error & 29.6\% & 29.4\% & 0.26\% \\
+95\% CI of the mean & 27.9--31.3\% & 27.8--31.1\% & -- \\
+Converged / diverged / inconclusive & 0 / 0 / 30 & 0 / 0 / 30 & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion}
+
+\subsection{Why the Initial Covariance Had Little Effect}
+
+One would expect the EKF to depend strongly on $P_0$, yet most curves in
+Figure~\ref{fig:rmse_curves} are flat. The multi-pass procedure in
+Section~\ref{sec:multipass} offers a direct explanation. The final pass starts from
+the initial guess but takes its covariance from the end of the second pass. By
+then the filter has processed the trajectory twice, and process noise has been
+added at each of the 480 steps. The covariance at the start of the final pass can
+therefore be expected to retain little memory of $P_0$.
+
+The flat curves should consequently not be read as evidence that the EKF is
+insensitive to $P_0$. They show that this multi-pass procedure largely removes the
+influence of $P_0$ on the final estimate. Answering RQ1 for the EKF itself requires
+a sweep in which the covariance is reset to $P_0(c)$ at the start of the evaluated
+pass.
+
+\subsection{Why the EKF Was Less Accurate than NLS}
+
+Several differences between the methods may contribute to the gap. This experiment
+does not separate their effects.
+
+\begin{itemize}
+    \item \textbf{Use of the data.} NLS fits one set of parameters to all
+    observations at once. The EKF linearizes around its current estimate at each
+    step and does not revisit earlier linearizations.
+    \item \textbf{Process noise on a constant parameter.} The true growth rate is
+    constant, but $Q$ lets the estimate drift. The added standard deviation is
+    $0.01\,\hat r_0$ per step, which would accumulate to about $0.15\,\hat r_0$ over
+    240 steps without measurements. NLS makes no such allowance. This may help to
+    explain why the EKF loses accuracy even from a perfect initial guess.
+    \item \textbf{Time of evaluation.} The estimate is read at the last time point,
+    when biomass has saturated and the data carry little information about $r$.
+    \item \textbf{Second pass.} The second pass applies reversed dynamics to data in
+    forward order. The covariance it passes on is computed from a model that does
+    not match the data.
+\end{itemize}
+
+The NLS result was almost independent of the starting point, which suggests that
+all starting points led to the same minimum. The comparison is favorable to NLS in
+one respect: the model it fits is exactly the one that generated the data.
+
+\subsection{Asymmetric Effect of the Initial Guess}
+
+The size of the initial error alone does not predict performance.
+Underestimating biomass was far more harmful than overestimating it by the same
+relative amount, and underestimating the substrate was beneficial. A guess with
+the wrong substrate can thus give a better final growth rate than a perfect guess.
+Because the estimated states are not constrained to satisfy $X+S=M$, errors in one
+component can be compensated by errors in another. We consider this a likely
+reason, but we did not test it.
+
+\section{Limitations}
+
+\begin{itemize}
+    \item \textbf{Covariance carry-over.} The results describe the multi-pass
+    implementation as it stands. They do not isolate the effect of $P_0$ on a
+    standard single-pass EKF or on a conventional forward-backward scheme.
+    \item \textbf{Survival criterion.} The state is clipped at $10^{-12}$, and a
+    collapse is recorded only if $X$ or $S$ is strictly below that value. A state
+    held at the floor is therefore not counted, and the reported absence of
+    collapses should not be taken as proof of numerical stability.
+    \item \textbf{Fixed noise settings.} Only one value each of $q$ and $\sigma$ was
+    tested, and the best $c$ may depend on both. The filter was also given the true
+    observation variance, which is not known in practice.
+    \item \textbf{Finite grid and sample.} The grid has about two points per decade,
+    and each cell has 30 realizations. Small differences between neighboring values
+    of $c$ should not be interpreted.
+    \item \textbf{Optimizer checks.} The per-run records, including the Nelder--Mead
+    success flag, were available only for realizations with seeds 42--49. The
+    optimizer reported success in all of them. For the remaining seeds we rely on
+    the aggregated NLS errors.
+    \item \textbf{Synthetic data.} The data were generated from the model used by
+    both estimators. Real cultures would add model mismatch.
+\end{itemize}
+
+\section{Future Work}
+
+\begin{enumerate}
+    \item Repeat the sweep with the covariance reset to $P_0(c)$ before each pass,
+    and with a backward pass that reads the data in reverse order. This is the most
+    important next step.
+    \item Vary $P_0$ and $Q$ together, including $Q = 0$ for the growth rate.
+    \item Evaluate the growth-rate estimate before saturation as well as at the end
+    of the trajectory.
+    \item Count runs that reach the clipping floor as numerical failures.
+    \item Test other noise levels, model mismatch and experimental data.
+\end{enumerate}
+
+\section{Conclusion}
+
+We studied how the initial covariance affects growth-rate estimation with a
+multi-pass EKF in a nonlinear growth model, using 57{,}600 runs.
+
+\textbf{RQ1.} In most configurations there was no clear optimal covariance scaling.
+The RMSE varied by less than 10\% over the entire grid in 35 of 64 configurations,
+and $c^*$ was on the edge of the grid in 27. This reflects at least in part that
+the implementation does not reset the covariance between passes.
+
+\textbf{RQ2.} The initial guess was much more important than $c$. Underestimating
+the initial biomass led to divergence in 92\% of runs, whereas underestimating the
+substrate improved convergence.
+
+\textbf{RQ3.} The EKF did not outperform batch NLS for any initial guess or any
+tested covariance. At the best $c$, its RMSE was between 1.4 and 5{,}020 times that
+of NLS.
+
+For this system and implementation, tuning $P_0$ did not make up for a poor initial
+guess, and batch NLS was the more accurate and more robust choice. Whether $P_0$
+would matter more in an EKF that restores it before the evaluated pass remains
+open.
+
+\section*{Acknowledgments}
+
+The author thanks the project supervisors and collaborators for their guidance and
+feedback.
+
+\begin{thebibliography}{9}
+
+\bibitem{kalman1960}
+R.~E. Kalman, ``A new approach to linear filtering and prediction problems,''
+\textit{Journal of Basic Engineering}, vol.~82, no.~1, pp.~35--45, 1960.
+
+\bibitem{anderson1979}
+B.~D.~O. Anderson and J.~B. Moore, \textit{Optimal Filtering}. Prentice-Hall, 1979.
+
+\bibitem{ljung1979}
+L. Ljung, ``Asymptotic behavior of the extended Kalman filter as a parameter
+estimator for linear systems,'' \textit{IEEE Transactions on Automatic Control},
+vol.~24, no.~1, pp.~36--50, 1979.
+
+\bibitem{julier1997}
+S.~J. Julier and J.~K. Uhlmann, ``A new extension of the Kalman filter to nonlinear
+systems,'' in \textit{Proc.\ AeroSense: Signal Processing, Sensor Fusion, and Target
+Recognition VI}, SPIE vol.~3068, pp.~182--193, 1997.
+
+\bibitem{neldermead1965}
+J.~A. Nelder and R. Mead, ``A simplex method for function minimization,''
+\textit{The Computer Journal}, vol.~7, no.~4, pp.~308--313, 1965.
+
+\end{thebibliography}
+
+\appendix
+
+\section{Experimental Settings}
+
+\begin{table}[H]
+\centering
+\caption{Simulation and estimation settings.}
+\label{tab:settings}
+\begin{tabular}{ll}
+\toprule
+Setting & Value \\
+\midrule
+True initial biomass, $X_0$ & $0.05~\mathrm{mL^{-1}}$ \\
+True initial substrate, $S_0$ & $1.1~\mathrm{mL^{-1}}$ \\
+True growth rate, $\rtrue$ & $0.4~\mathrm{mL\,h^{-1}}$ \\
+Duration and sampling interval & 20~h, 5~min (241 points) \\
+Noise standard deviation, $\sigma$ & 0.01 \\
+Observation variance, $R$ & $10^{-4}$ \\
+Process noise multiplier, $q$ & $10^{-4}$ \\
+Covariance multiplier, $c$ & 30 values, $10^{-7}$ to $10^{7}$ \\
+Number of passes & 3 \\
+Initial-guess configurations & 64 \\
+Noise realizations & 30 (seeds 42--71) \\
+Total EKF runs & 57{,}600 \\
+Convergence criterion & $\delta < 10\%$ for the last 20 steps \\
+Large-error criterion & $\delta \geq 100\%$ at the last step \\
+State floor & $10^{-12}$ \\
+Minimum survival rate for $c^*$ & 90\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Results for All Configurations}
+\label{app:all}
+
+In Table~\ref{tab:all}, ``worst/best'' is the largest RMSE on the grid divided by
+the RMSE at $c^*$, and ``EKF/NLS'' is the RMSE at $c^*$ divided by that of batch NLS.
+The last three columns count the converged (C), diverged (D) and inconclusive (I)
+runs at $c^*$. A dagger marks values of $c^*$ on the edge of the grid.
+
+\footnotesize
+\begin{longtable}{rrrrrrrrrr}
+\caption{EKF results at $c^*$ for all 64 initial-guess configurations.}
+\label{tab:all}\\
+\toprule
+$e_X$ & $e_S$ & $e_r$ & $c^*$ & RMSE & Worst/best & EKF/NLS & C & D & I \\
+\midrule
+\endfirsthead
+\toprule
+$e_X$ & $e_S$ & $e_r$ & $c^*$ & RMSE & Worst/best & EKF/NLS & C & D & I \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+$-0.5$ & $-0.5$ & $-0.5$ & $5.3\times 10^{0}$ & 0.0841 & 2.95 & 69.7 & 25 & 0 & 5 \\
+$-0.5$ & $-0.5$ & $0$ & $1.6\times 10^{1}$ & 0.9402 & 1.38 & 777.9 & 0 & 30 & 0 \\
+$-0.5$ & $-0.5$ & $0.5$ & $10^{-7}$\rlap{\,\textdagger} & 2.2797 & 1.05 & 1884.7 & 0 & 30 & 0 \\
+$-0.5$ & $-0.5$ & $2$ & $10^{-7}$\rlap{\,\textdagger} & 6.0197 & 1.02 & 5020.3 & 0 & 30 & 0 \\
+$-0.5$ & $0$ & $-0.5$ & $10^{-7}$\rlap{\,\textdagger} & 0.3960 & 1.11 & 327.7 & 0 & 8 & 22 \\
+$-0.5$ & $0$ & $0$ & $10^{-7}$\rlap{\,\textdagger} & 1.5024 & 1.05 & 1243.3 & 0 & 30 & 0 \\
+$-0.5$ & $0$ & $0.5$ & $10^{-7}$\rlap{\,\textdagger} & 2.7969 & 1.02 & 2314.8 & 0 & 30 & 0 \\
+$-0.5$ & $0$ & $2$ & $10^{7}$\rlap{\,\textdagger} & 5.1925 & 1.01 & 4299.6 & 0 & 30 & 0 \\
+$-0.5$ & $0.5$ & $-0.5$ & $10^{-7}$\rlap{\,\textdagger} & 0.4729 & 1.08 & 391.5 & 0 & 30 & 0 \\
+$-0.5$ & $0.5$ & $0$ & $10^{-7}$\rlap{\,\textdagger} & 1.7250 & 1.03 & 1427.8 & 0 & 30 & 0 \\
+$-0.5$ & $0.5$ & $0.5$ & $10^{7}$\rlap{\,\textdagger} & 2.7336 & 1.02 & 2263.4 & 0 & 30 & 0 \\
+$-0.5$ & $0.5$ & $2$ & $10^{7}$\rlap{\,\textdagger} & 3.8955 & 1.02 & 3209.7 & 0 & 30 & 0 \\
+$-0.5$ & $2$ & $-0.5$ & $10^{-7}$\rlap{\,\textdagger} & 0.6570 & 1.04 & 544.0 & 0 & 30 & 0 \\
+$-0.5$ & $2$ & $0$ & $10^{7}$\rlap{\,\textdagger} & 1.4444 & 1.02 & 1190.3 & 0 & 30 & 0 \\
+$-0.5$ & $2$ & $0.5$ & $10^{7}$\rlap{\,\textdagger} & 1.7191 & 1.02 & 1414.2 & 0 & 30 & 0 \\
+$-0.5$ & $2$ & $2$ & $1.5\times 10^{2}$ & 2.2559 & 1.02 & 1868.0 & 0 & 30 & 0 \\
+\midrule
+$0$ & $-0.5$ & $-0.5$ & $6.7\times 10^{-3}$ & 0.0017 & 17.97 & 1.4 & 30 & 0 & 0 \\
+$0$ & $-0.5$ & $0$ & $1.2\times 10^{5}$ & 0.0278 & 1.45 & 23.0 & 25 & 0 & 5 \\
+$0$ & $-0.5$ & $0.5$ & $3.6\times 10^{5}$ & 0.0292 & 1.45 & 24.2 & 22 & 0 & 8 \\
+$0$ & $-0.5$ & $2$ & $10^{-7}$\rlap{\,\textdagger} & 0.0345 & 1.81 & 28.5 & 19 & 0 & 11 \\
+$0$ & $0$ & $-0.5$ & $5.3\times 10^{0}$ & 0.0824 & 1.07 & 68.1 & 0 & 0 & 30 \\
+$0$ & $0$ & $0$ & $10^{-7}$\rlap{\,\textdagger} & 0.0427 & 1.04 & 35.3 & 14 & 0 & 16 \\
+$0$ & $0$ & $0.5$ & $10^{7}$\rlap{\,\textdagger} & 0.0433 & 1.13 & 35.8 & 15 & 0 & 15 \\
+$0$ & $0$ & $2$ & $1.3\times 10^{4}$ & 0.1281 & 1.11 & 106.1 & 4 & 0 & 26 \\
+$0$ & $0.5$ & $-0.5$ & $1.7\times 10^{0}$ & 0.1370 & 1.02 & 113.3 & 0 & 0 & 30 \\
+$0$ & $0.5$ & $0$ & $10^{7}$\rlap{\,\textdagger} & 0.1053 & 1.04 & 87.1 & 0 & 0 & 30 \\
+$0$ & $0.5$ & $0.5$ & $10^{7}$\rlap{\,\textdagger} & 0.1183 & 1.09 & 97.9 & 0 & 0 & 30 \\
+$0$ & $0.5$ & $2$ & $4.5\times 10^{2}$ & 0.2914 & 1.04 & 241.3 & 0 & 0 & 30 \\
+$0$ & $2$ & $-0.5$ & $1.5\times 10^{2}$ & 0.2240 & 1.02 & 185.5 & 0 & 0 & 30 \\
+$0$ & $2$ & $0$ & $5.3\times 10^{0}$ & 0.2437 & 1.10 & 201.7 & 0 & 0 & 30 \\
+$0$ & $2$ & $0.5$ & $5.3\times 10^{0}$ & 0.3534 & 1.10 & 292.6 & 2 & 0 & 28 \\
+$0$ & $2$ & $2$ & $4.2\times 10^{3}$ & 0.3904 & 1.00 & 322.6 & 0 & 0 & 30 \\
+\midrule
+$0.5$ & $-0.5$ & $-0.5$ & $5.3\times 10^{0}$ & 0.0020 & 9.69 & 1.7 & 30 & 0 & 0 \\
+$0.5$ & $-0.5$ & $0$ & $5.7\times 10^{-1}$ & 0.0306 & 1.07 & 25.3 & 28 & 0 & 2 \\
+$0.5$ & $-0.5$ & $0.5$ & $5.7\times 10^{-1}$ & 0.0289 & 1.19 & 23.8 & 26 & 0 & 4 \\
+$0.5$ & $-0.5$ & $2$ & $10^{-7}$\rlap{\,\textdagger} & 0.0449 & 1.45 & 37.2 & 13 & 0 & 17 \\
+$0.5$ & $0$ & $-0.5$ & $1.7\times 10^{0}$ & 0.0813 & 1.10 & 67.3 & 0 & 0 & 30 \\
+$0.5$ & $0$ & $0$ & $1.5\times 10^{2}$ & 0.0378 & 1.08 & 31.3 & 19 & 0 & 11 \\
+$0.5$ & $0$ & $0.5$ & $10^{7}$\rlap{\,\textdagger} & 0.0448 & 1.05 & 37.1 & 12 & 0 & 18 \\
+$0.5$ & $0$ & $2$ & $10^{7}$\rlap{\,\textdagger} & 0.1577 & 1.04 & 130.7 & 0 & 0 & 30 \\
+$0.5$ & $0.5$ & $-0.5$ & $4.5\times 10^{2}$ & 0.1288 & 1.06 & 106.7 & 0 & 0 & 30 \\
+$0.5$ & $0.5$ & $0$ & $1.5\times 10^{2}$ & 0.1017 & 1.02 & 84.1 & 0 & 0 & 30 \\
+$0.5$ & $0.5$ & $0.5$ & $10^{7}$\rlap{\,\textdagger} & 0.1190 & 1.01 & 98.5 & 0 & 0 & 30 \\
+$0.5$ & $0.5$ & $2$ & $10^{7}$\rlap{\,\textdagger} & 0.2738 & 1.01 & 226.6 & 0 & 0 & 30 \\
+$0.5$ & $2$ & $-0.5$ & $1.5\times 10^{2}$ & 0.2187 & 1.01 & 181.2 & 0 & 0 & 30 \\
+$0.5$ & $2$ & $0$ & $10^{7}$\rlap{\,\textdagger} & 0.2299 & 1.00 & 190.8 & 0 & 0 & 30 \\
+$0.5$ & $2$ & $0.5$ & $2.0\times 10^{-2}$ & 0.2956 & 1.01 & 244.7 & 0 & 0 & 30 \\
+$0.5$ & $2$ & $2$ & $6.7\times 10^{-3}$ & 0.3484 & 1.01 & 288.4 & 0 & 0 & 30 \\
+\midrule
+$2$ & $-0.5$ & $-0.5$ & $5.7\times 10^{-1}$ & 0.0197 & 13.03 & 16.3 & 30 & 0 & 0 \\
+$2$ & $-0.5$ & $0$ & $1.7\times 10^{0}$ & 0.0094 & 40.81 & 7.8 & 30 & 0 & 0 \\
+$2$ & $-0.5$ & $0.5$ & $6.2\times 10^{-2}$ & 0.0114 & 29.99 & 9.5 & 30 & 0 & 0 \\
+$2$ & $-0.5$ & $2$ & $1.3\times 10^{4}$ & 0.0529 & 6.07 & 43.8 & 10 & 0 & 20 \\
+$2$ & $0$ & $-0.5$ & $1.9\times 10^{-1}$ & 0.0962 & 3.65 & 79.5 & 0 & 0 & 30 \\
+$2$ & $0$ & $0$ & $6.2\times 10^{-2}$ & 0.0468 & 11.73 & 38.4 & 3 & 0 & 27 \\
+$2$ & $0$ & $0.5$ & $3.3\times 10^{6}$ & 0.0455 & 2.78 & 37.7 & 9 & 0 & 21 \\
+$2$ & $0$ & $2$ & $1.7\times 10^{0}$ & 0.1159 & 1.39 & 96.0 & 3 & 0 & 27 \\
+$2$ & $0.5$ & $-0.5$ & $6.2\times 10^{-2}$ & 0.1417 & 2.01 & 117.2 & 0 & 0 & 30 \\
+$2$ & $0.5$ & $0$ & $10^{7}$\rlap{\,\textdagger} & 0.0361 & 3.17 & 29.9 & 25 & 0 & 5 \\
+$2$ & $0.5$ & $0.5$ & $1.5\times 10^{2}$ & 0.1164 & 1.29 & 96.3 & 0 & 0 & 30 \\
+$2$ & $0.5$ & $2$ & $1.6\times 10^{1}$ & 0.0984 & 1.17 & 81.6 & 5 & 0 & 25 \\
+$2$ & $2$ & $-0.5$ & $10^{7}$\rlap{\,\textdagger} & 0.1629 & 1.42 & 134.7 & 0 & 0 & 30 \\
+$2$ & $2$ & $0$ & $10^{7}$\rlap{\,\textdagger} & 0.1686 & 1.14 & 139.6 & 0 & 0 & 30 \\
+$2$ & $2$ & $0.5$ & $3.3\times 10^{6}$ & 0.1649 & 1.16 & 136.8 & 0 & 0 & 30 \\
+$2$ & $2$ & $2$ & $2.2\times 10^{-3}$ & 0.2833 & 1.03 & 234.3 & 0 & 0 & 30 \\
+\end{longtable}
+
+\end{document}
